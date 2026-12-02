@@ -2,6 +2,8 @@
 
 Runs daily in GitHub Actions (.github/workflows/wiki-prices.yml); can also be run by hand:
     FISHAO_SITE_URL=https://fishao-fiyat.onrender.com FISHAO_UPLOAD_KEY=... python scripts/wiki_prices.py
+
+https://www.fishao.net/wiki/market loads all fish prices at once from /wiki/market/__data.json.
 """
 import itertools
 import json
@@ -14,9 +16,8 @@ from pathlib import Path
 from curl_cffi import requests
 
 HERE = Path(__file__).resolve().parent
-WIKI = "https://www.fishao.net/wiki/fish/{}/__data.json"
+WIKI_MARKET = "https://www.fishao.net/wiki/market/__data.json"
 LAST_FILE = Path(os.environ.get("WIKI_LAST_FILE", HERE / ".wiki-last.json"))
-DELAY_SEC = 0.3  # gentle rate limiting
 UNCHANGED_RETRIES = 2
 UNCHANGED_WAIT_SEC = 15 * 60
 
@@ -38,7 +39,7 @@ BROWSER_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     "Accept": "application/json, text/plain, */*",
     "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
-    "Referer": "https://www.fishao.net/wiki",
+    "Referer": "https://www.fishao.net/wiki/market",
 }
 
 PROXY_CYCLE = itertools.cycle(PROXIES)
@@ -50,63 +51,76 @@ SESSION.proxies = {"http": CURRENT_PROXY, "https": CURRENT_PROXY}
 
 
 def rotate_proxy():
-    global CURRENT_PROXY, SESSION
+    global CURRENT_PROXY
     CURRENT_PROXY = next(PROXY_CYCLE)
     SESSION.proxies = {"http": CURRENT_PROXY, "https": CURRENT_PROXY}
 
 
-def fetch_market(fid):
-    """(price, change) for one fish; None if not found/no price."""
-    url = WIKI.format(fid)
-    page = None
-    for attempt in range(len(PROXIES)):
-        try:
-            r = SESSION.get(url, timeout=12)
-            if r.status_code == 404:
-                return None
-            if r.status_code == 200:
-                page = r.json()
-                break
-            rotate_proxy()
-            time.sleep(0.5)
-        except Exception:
-            rotate_proxy()
-            time.sleep(0.5)
+def parse_market_prices(page):
+    """Parse SvelteKit devalue payload from /wiki/market/__data.json -> {fid: (price, change)}."""
+    if not isinstance(page, dict):
+        return {}
+    for node in reversed(page.get("nodes") or []):
+        if not isinstance(node, dict) or node.get("type") != "data":
+            continue
+        d = node.get("data")
+        if not isinstance(d, list) or not d or not isinstance(d[0], dict) or "prices" not in d[0]:
+            continue
+        prices_idx = d[0]["prices"]
+        if not isinstance(prices_idx, int) or not (0 <= prices_idx < len(d)):
+            continue
+        prices_map = d[prices_idx]
+        if not isinstance(prices_map, dict):
+            continue
+        result = {}
+        for fid_str, entry_idx in prices_map.items():
+            if not str(fid_str).isdigit():
+                continue
+            if not isinstance(entry_idx, int) or not (0 <= entry_idx < len(d)):
+                continue
+            entry = d[entry_idx]
+            if not isinstance(entry, dict) or "price" not in entry:
+                continue
+            p_idx = entry.get("price")
+            c_idx = entry.get("change")
+            price = d[p_idx] if isinstance(p_idx, int) and 0 <= p_idx < len(d) else None
+            change = d[c_idx] if isinstance(c_idx, int) and 0 <= c_idx < len(d) else None
+            if isinstance(price, int) and price > 0:
+                result[int(fid_str)] = (price, change)
+        return result
+    return {}
 
-    if not page:
-        return None
-    nodes = page.get("nodes", [])
-    if not nodes:
-        return None
-    node = nodes[-1]
-    if not node or node.get("type") != "data":
-        return None
-    d = node.get("data")
-    if not d or not isinstance(d, list) or not d[0]:
-        return None
-    market = d[d[0]["market"]] if "market" in d[0] else None
-    if not isinstance(market, dict) or "price" not in market:
-        return None
-    price = d[market["price"]]
-    change = d[market["change"]] if "change" in market else None
-    return (price, change) if isinstance(price, int) and price > 0 else None
+
+def fetch_market_all():
+    """Fetch all fish prices in a single request from /wiki/market/__data.json."""
+    last_err = None
+    for _ in range(len(PROXIES)):
+        try:
+            r = SESSION.get(WIKI_MARKET, timeout=20)
+            if r.status_code == 200:
+                prices = parse_market_prices(r.json())
+                if prices:
+                    return prices
+                last_err = "empty prices payload"
+            else:
+                last_err = f"HTTP {r.status_code}"
+        except Exception as e:
+            last_err = f"{type(e).__name__}: {e}"
+        rotate_proxy()
+        time.sleep(0.5)
+    raise RuntimeError(f"Could not fetch market prices ({last_err})")
 
 
 def fetch_all(fish_list):
+    prices = fetch_market_all()
     fish, failed = [], []
-    total = len(fish_list)
-    for i, f in enumerate(fish_list, 1):
-        try:
-            m = fetch_market(f["id"])
-        except Exception as e:
-            failed.append(f"{f['id']} ({e})")
-            m = None
+    for f in fish_list:
+        m = prices.get(f["id"])
         if m:
             fish.append({"id": f["id"], "name": f["en"], "name_tr": f["tr"], "price": m[0], "change": m[1]})
-        if i % 10 == 0 or i == total:
-            print(f"\rFetching prices: {i}/{total} ({len(fish)} found)...", end="", flush=True)
-        time.sleep(DELAY_SEC)
-    print()
+        else:
+            failed.append(str(f["id"]))
+    print(f"Fetched {len(fish)}/{len(fish_list)} fish prices from /wiki/market.")
     return fish, failed
 
 
